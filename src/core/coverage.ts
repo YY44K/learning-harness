@@ -64,9 +64,24 @@ export function teacherProseBlocks(messages: ReadonlyArray<LhMessage>): string[]
 	return out;
 }
 
-/** Tokens of a message's view — chars/4, ceil, the app-wide estimate. */
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303F\uFF00-\uFFEF]/gu;
+const CJK_TOKEN_RATIO_THRESHOLD = 0.1;
+
+/** Heuristic token count for extraction views and chunk budgeting: keeps
+ *  chars/4 when CJK share is below 10%, and switches to UTF-8 bytes/4
+ *  (~0.75 tok/CJK char + 0.25 tok/ASCII char on BMP) at 10% or above. */
+export function estimateTextTokens(text: string): number {
+	if (text.length === 0) return 0;
+	const cjkCount = text.match(CJK_RE)?.length ?? 0;
+	if (cjkCount / text.length >= CJK_TOKEN_RATIO_THRESHOLD) {
+		return Math.ceil(Buffer.byteLength(text, "utf8") / 4);
+	}
+	return Math.ceil(text.length / 4);
+}
+
+/** Tokens of a message's view (see `estimateTextTokens`). */
 export function viewTokens(lines: string[]): number {
-	return Math.ceil(lines.join("\n").length / 4);
+	return estimateTextTokens(lines.join("\n"));
 }
 
 /**

@@ -29,7 +29,7 @@ import { getGraph, mergeFindings, type DerivedGraph, type EmissionStats, type Gr
 import type { GraphStore } from "../../core/ports.ts";
 import { emit } from "../../core/events.ts";
 import { settleGraphLayout } from "../../core/layout-settle.ts";
-import { batchRuns, coverageOf, messageViewLines } from "../../core/coverage.ts";
+import { batchRuns, coverageOf, estimateTextTokens, messageViewLines } from "../../core/coverage.ts";
 import { failedOutputCallIds, type LhMessage } from "../../core/native-messages.ts";
 import { prepareAuditorReview } from "../tools/graph.ts";
 import { runSubmitAgent, healStringifiedArrays } from "./submit-agent.ts";
@@ -500,6 +500,7 @@ function runExtractor(
 	batchIds: ReadonlySet<string>,
 	signal: AbortSignal | undefined,
 	onStep: (usage: Usage, model: string, step: number, finishReason: string, tools: string) => void,
+	onUsage: (usage: Usage, model: string) => void,
 ): Promise<SessionFindings> {
 	// Chains in (the wire), chains out (the store) — no translation seam
 	// since chains-primary. Validation runs at the submit seam (error-back)
@@ -519,6 +520,7 @@ function runExtractor(
 		prompt,
 		engine,
 		signal,
+		onUsage,
 		onStep,
 		neverSubmitted: "the extractor never submitted findings",
 		prepareArguments: healStringifiedArrays,
@@ -536,6 +538,7 @@ function runNotesExtractor(
 	existingIds: ReadonlySet<string>,
 	signal: AbortSignal | undefined,
 	onStep: (usage: Usage, model: string, step: number, finishReason: string, tools: string) => void,
+	onUsage: (usage: Usage, model: string) => void,
 ): Promise<NotesFindings> {
 	return runSubmitAgent<FindingsSubmit>({
 		role: "extractor",
@@ -550,6 +553,7 @@ function runNotesExtractor(
 		prompt,
 		engine,
 		signal,
+		onUsage,
 		onStep,
 		neverSubmitted: "the extractor never submitted findings",
 		prepareArguments: healStringifiedArrays,
@@ -593,6 +597,7 @@ function runAuditor(
 	prompt: string,
 	signal: AbortSignal | undefined,
 	onStep: (usage: Usage, model: string, step: number, finishReason: string, tools: string) => void,
+	onUsage: (usage: Usage, model: string) => void,
 	tools: Record<string, AgentTool<any>>,
 ): Promise<AuditVerdicts> {
 	return runSubmitAgent({
@@ -607,6 +612,7 @@ function runAuditor(
 		prompt,
 		engine,
 		signal,
+		onUsage,
 		onStep,
 		neverSubmitted: "the auditor never submitted a review",
 		extraTools: tools,
@@ -1120,10 +1126,10 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			new Set(graph.nodes.map((n) => n.id)),
 			batchIds,
 			signal,
-			(usage, model, step, finishReason, tools) => {
-				recordStep(jobKey, "extractor", callUsage(usage), model);
+			(_usage, _model, step, finishReason, tools) => {
 				console.info(`[extraction] extractor step ${step}: ${finishReason}, tools: ${tools}`);
 			},
+			(usage, model) => recordStep(jobKey, "extractor", callUsage(usage), model),
 		);
 		console.info(`[extraction ${jobKey}] extractor done in ${Math.round(performance.now() - t0)}ms`);
 		return findings;
@@ -1164,10 +1170,10 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 					2,
 				)}`,
 			signal,
-			(usage, model, step, finishReason, tools) => {
-				recordStep(jobKey, "auditor", callUsage(usage), model);
+			(_usage, _model, step, finishReason, tools) => {
 				console.info(`[extraction] auditor step ${step}: ${finishReason}, tools: ${tools}`);
 			},
+			(usage, model) => recordStep(jobKey, "auditor", callUsage(usage), model),
 			review.tools,
 		);
 		console.info(
@@ -1460,15 +1466,16 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 	/** Chunk the notes text under the same budget the chat path uses
 	 * (owner, 2026-09-28: the whole-file-in-one-call design collapsed a
 	 * weak model — 26 propositions, structure bleed mid-emission).
-	 * Greedy by line, chars/4 like every other estimate in the app; a
-	 * single over-budget line rides alone (never split a line). */
+	 * Greedy by line, using the same CJK-aware `estimateTextTokens`
+	 * heuristic as chat extraction; a single over-budget line rides alone
+	 * (never split a line). */
 	function chunkNotes(text: string, budget: number): string[] {
 		if (text.trim().length === 0) return [];
 		const out: string[] = [];
 		let current = "";
 		for (const line of text.split("\n")) {
 			const candidate = current.length === 0 ? line : current + "\n" + line;
-			if (current.length > 0 && Math.ceil(candidate.length / 4) > budget) {
+			if (current.length > 0 && estimateTextTokens(candidate) > budget) {
 				out.push(current);
 				current = line;
 			} else {
@@ -1505,10 +1512,10 @@ export function createExtractionPipeline(deps: ExtractionPipelineDeps): Extracti
 			prompt,
 			new Set(graph.nodes.map((n) => n.id)),
 			signal,
-			(usage, model, step, finishReason, tools) => {
-				recordStep(jobKey, "extractor", callUsage(usage), model);
+			(_usage, _model, step, finishReason, tools) => {
 				console.info(`[extraction] extractor step ${step}: ${finishReason}, tools: ${tools}`);
 			},
+			(usage, model) => recordStep(jobKey, "extractor", callUsage(usage), model),
 		);
 		console.info(`[extraction ${jobKey}] notes extractor done in ${Math.round(performance.now() - t0)}ms`);
 		return findings;

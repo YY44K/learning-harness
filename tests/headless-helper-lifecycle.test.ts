@@ -1,11 +1,42 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
-import { syncBuiltinESMExports } from "node:module";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { it, mock } from "node:test";
 import puppeteer, { type Browser } from "puppeteer-core";
-import { realHeadless } from "../src/agent/subagents/headless.ts";
+import { browserServiceBinary, realHeadless } from "../src/agent/subagents/headless.ts";
+
+function electronBinaryName(): { electronDir: string; exe: string; hasDistBinary: boolean } {
+	const req = createRequire(import.meta.url);
+	const electronDir = dirname(req.resolve("electron/package.json"));
+	const pathFile = join(electronDir, "path.txt");
+	const exe = existsSync(pathFile) ? readFileSync(pathFile, "utf-8").trim() : "";
+	const hasDistBinary = Boolean(exe && existsSync(join(electronDir, "dist", exe)));
+	return { electronDir, exe: exe || "electron", hasDistBinary };
+}
+
+function withElectronOverride(): { overrideDir: string; dummyPath: string; restore(): void } {
+	const previous = process.env.ELECTRON_OVERRIDE_DIST_PATH;
+	const { exe } = electronBinaryName();
+	const overrideDir = mkdtempSync(join(tmpdir(), "lh-electron-override-"));
+	const dummyPath = join(overrideDir, exe);
+	mkdirSync(dirname(dummyPath), { recursive: true });
+	writeFileSync(dummyPath, "dummy");
+	process.env.ELECTRON_OVERRIDE_DIST_PATH = overrideDir;
+	return {
+		overrideDir,
+		dummyPath,
+		restore() {
+			if (previous === undefined) delete process.env.ELECTRON_OVERRIDE_DIST_PATH;
+			else process.env.ELECTRON_OVERRIDE_DIST_PATH = previous;
+			rmSync(overrideDir, { recursive: true, force: true });
+		},
+	};
+}
 
 function deferred() {
 	let resolve!: () => void;
@@ -16,6 +47,7 @@ function deferred() {
 /** Production entry point, with only process/CDP transport mocked. No process,
  * browser, DNS lookup or socket is actually opened by this fixture. */
 function lifecycleFixture() {
+	const electronOverride = withElectronOverride();
 	const killed: number[] = [];
 	const spawned = deferred(), heldLoad = deferred(), releaseLoad = deferred();
 	let pauseHandshake = false, connections = 0;
@@ -76,6 +108,7 @@ function lifecycleFixture() {
 			// this fixture's module-global helper, or start a real process.
 			for (const helper of helpers) { helper.owner.alive = false; helper.proc.exitCode = 0; }
 			mock.restoreAll(); syncBuiltinESMExports();
+			electronOverride.restore();
 		},
 	};
 }
@@ -139,4 +172,28 @@ it("concurrent cold-start production demos cannot replace the helper whose retir
 		assert.equal(fixture.helpers[1]!.guarded(), false);
 		assert.equal(fixture.helpers[1]!.page.listenerCount("request"), 0);
 	} finally { fixture.dispose(); }
+});
+
+it("browserServiceBinary checks ELECTRON_OVERRIDE_DIST_PATH and path.txt/dist without invoking install.js", () => {
+	const previous = process.env.ELECTRON_OVERRIDE_DIST_PATH;
+	const emptyDir = mkdtempSync(join(tmpdir(), "lh-electron-empty-"));
+	try {
+		process.env.ELECTRON_OVERRIDE_DIST_PATH = emptyDir;
+		assert.equal(browserServiceBinary(), null);
+
+		delete process.env.ELECTRON_OVERRIDE_DIST_PATH;
+		const { hasDistBinary } = electronBinaryName();
+		if (!hasDistBinary) assert.equal(browserServiceBinary(), null);
+
+		const override = withElectronOverride();
+		try {
+			assert.equal(browserServiceBinary(), override.dummyPath);
+		} finally {
+			override.restore();
+		}
+	} finally {
+		if (previous === undefined) delete process.env.ELECTRON_OVERRIDE_DIST_PATH;
+		else process.env.ELECTRON_OVERRIDE_DIST_PATH = previous;
+		rmSync(emptyDir, { recursive: true, force: true });
+	}
 });

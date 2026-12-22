@@ -294,18 +294,29 @@ export async function runPdfReaderAgent(
 		if (engine.model.provider === ANTIGRAVITY_PROVIDER) {
 			opts.abortSignal?.throwIfAborted();
 			const acpSessionKey = `pdf-reader:${sessionId}`;
+			const pendingRender: { current: { text: string; images: RenderedPage[] } | null } = { current: null };
 			const labels = { pdf_info: "PDF Info", pdf_extract: "PDF Extract", pdf_search: "PDF Search", pdf_render: "PDF Render" };
 			const agentTools: AgentTool<any, any>[] = Object.entries(labels).map(([name, label]) => ({
 				...tools[name]!, label,
 				execute: async (_id, args: Record<string, unknown>) => {
 					const outcome = await executeTool(name, args ?? {});
+					opts.abortSignal?.throwIfAborted();
 					if (outcome.kind === "text") return { content: [{ type: "text", text: outcome.text }], details: null, isError: outcome.text.startsWith("ERROR:") };
+					if (!outcome.images.some((pg) => pg.image.ok)) {
+						return { content: pageBlocks(outcome.images), details: null };
+					}
+					const pages = outcome.images.map((pg) => `p${pg.page}`).join(", ");
+					// Hand rendered PNGs back in a resumed user prompt instead of
+					// the MCP tool response: agy 1.6.1 offloads large MCP images to
+					// disk instead of showing them inline.
+					pendingRender.current = {
+						text: `Rendered ${outcome.images.length} page(s) at ${outcome.dpi} DPI (${pages}). Read the images carefully (equations, diagrams, layout):`,
+						images: outcome.images,
+					};
 					return {
-						content: [
-							{ type: "text", text: `Rendered ${outcome.images.length} page(s) at ${outcome.dpi} DPI (${outcome.images.map((pg) => `p${pg.page}`).join(", ")}). Read the images carefully (equations, diagrams, layout).` },
-							...pageBlocks(outcome.images),
-						],
+						content: [{ type: "text", text: `Rendered ${outcome.images.length} page(s) at ${outcome.dpi} DPI (${pages}). The page image(s) follow in the next message for inspection.` }],
 						details: null,
+						terminate: true,
 					};
 				},
 			}));
@@ -353,13 +364,30 @@ export async function runPdfReaderAgent(
 				}
 			});
 			try {
+				const throwIfFailed = () => {
+					if (aborted || opts.abortSignal?.aborted) {
+						const err = new Error("aborted");
+						err.name = "AbortError";
+						throw err;
+					}
+					if (errorMessage !== undefined) throw new Error(errorMessage);
+				};
+				const drainPendingRender = async () => {
+					while (pendingRender.current && (maxIterations === undefined || turns < maxIterations)) {
+						if (!commitLiveAcpSession(acpSessionKey, agent.state.messages)) throw new Error("Antigravity PDF reader's native continuation is not synchronized");
+						const pending = pendingRender.current;
+						pendingRender.current = null;
+						await agent.prompt({
+							role: "user",
+							content: [{ type: "text", text: pending.text }, ...pageBlocks(pending.images)],
+							timestamp: Date.now(),
+						});
+						throwIfFailed();
+					}
+				};
 				await agent.continue();
-				if (aborted || opts.abortSignal?.aborted) {
-					const err = new Error("aborted");
-					err.name = "AbortError";
-					throw err;
-				}
-				if (errorMessage !== undefined) throw new Error(errorMessage);
+				throwIfFailed();
+				await drainPendingRender();
 				if (consulted.size === 0 && !nudged && (maxIterations === undefined || turns < maxIterations)) {
 					if (!commitLiveAcpSession(acpSessionKey, agent.state.messages)) throw new Error("Antigravity PDF reader's native continuation is not synchronized");
 					nudged = true;
@@ -368,12 +396,8 @@ export async function runPdfReaderAgent(
 						content: UNREAD_FINISH_MESSAGE,
 						timestamp: Date.now(),
 					});
-					if (aborted || opts.abortSignal?.aborted) {
-						const err = new Error("aborted");
-						err.name = "AbortError";
-						throw err;
-					}
-					if (errorMessage !== undefined) throw new Error(errorMessage);
+					throwIfFailed();
+					await drainPendingRender();
 				}
 				const assistants = agent.state.messages.filter((m) => (m as { role?: string }).role === "assistant") as AssistantMessage[];
 				const last = assistants[assistants.length - 1];

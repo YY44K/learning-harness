@@ -162,13 +162,22 @@ export function browserServiceSpawnEnv(
 
 /** The helper binary: inside the packaged app the server runs under
  *  ELECTRON_RUN_AS_NODE so process.execPath IS the app binary; in dev
- *  (plain node) the electron package resolves to the dev binary path. */
+ *  (plain node) inspect electron's path.txt/dist (or ELECTRON_OVERRIDE_DIST_PATH)
+ *  without executing electron/index.js, which synchronously runs install.js. */
 export function browserServiceBinary(): string | null {
 	if (process.versions.electron) return process.execPath;
 	try {
 		const req = createRequire(import.meta.url);
-		const p = req("electron") as unknown as string;
-		return typeof p === "string" && p.length > 0 ? p : null;
+		const electronDir = path.dirname(req.resolve("electron/package.json"));
+		const pathFile = path.join(electronDir, "path.txt");
+		const exe = fs.existsSync(pathFile) ? fs.readFileSync(pathFile, "utf-8").trim() : "";
+		const override = process.env.ELECTRON_OVERRIDE_DIST_PATH;
+		const candidate = override
+			? path.join(override, exe || "electron")
+			: exe
+				? path.join(electronDir, "dist", exe)
+				: null;
+		return candidate && fs.existsSync(candidate) ? candidate : null;
 	} catch {
 		return null;
 	}

@@ -72,7 +72,7 @@ rl.on('line', async line => {
   const { id, method, params } = JSON.parse(line);
   appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ method, sessionId: params?.sessionId, prompt: params?.prompt }) + '\\n');
   if (method === 'initialize') {
-    reply(id, { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' },
+    reply(id, { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.1' },
       agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } } });
   } else if (method === 'session/new' || method === 'session/resume') {
     if (method === 'session/resume') sessionId = params.sessionId;

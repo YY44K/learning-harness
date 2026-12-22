@@ -56,6 +56,8 @@ export type DirectMcpServer = {
 	beginTurn(tools: readonly AgentTool<any, any>[], callbacks: DirectMcpCallbacks): void;
 	/** Revoke admission immediately, cancel calls and await settlement of started tool events. */
 	endTurn(): Promise<void>;
+	/** Whether another authenticated tools/call is already queued behind the active call. */
+	hasPendingCalls(): boolean;
 	close(): Promise<void>;
 };
 
@@ -65,6 +67,7 @@ interface Turn {
 	controller: AbortController;
 	accepting: boolean;
 	failureReported: boolean;
+	queuedCalls: number;
 	requests: Map<RpcId, AbortController>;
 	tail: Promise<void>;
 }
@@ -520,7 +523,9 @@ export async function createDirectMcpServer(tools: readonly AgentTool<any, any>[
 		res.on("error", onDisconnect);
 		if (res.destroyed) onDisconnect();
 		const toolCall: ToolCall = { type: "toolCall", id: `agy_${randomUUID()}`, name, arguments: args as JsonObject };
+		turn.queuedCalls++;
 		const work = turn.tail.then(async () => {
+			turn.queuedCalls--;
 			if (!isActive() || signal.aborted) {
 				reject("queuedAborted");
 				callError("Operation aborted");
@@ -601,10 +606,11 @@ export async function createDirectMcpServer(tools: readonly AgentTool<any, any>[
 			log("mcp.admission", { registryTools, listRequests, listResponses });
 			currentTurn = {
 				tools: new Map(nextTools.map((tool) => [tool.name, tool])), callbacks,
-				controller: new AbortController(), accepting: true, failureReported: false, requests: new Map(), tail: Promise.resolve(),
+				controller: new AbortController(), accepting: true, failureReported: false, queuedCalls: 0, requests: new Map(), tail: Promise.resolve(),
 			};
 		},
 		endTurn,
+		hasPendingCalls: () => (currentTurn?.queuedCalls ?? 0) > 0,
 		close: async () => {
 			if (closed) return;
 			closed = true;

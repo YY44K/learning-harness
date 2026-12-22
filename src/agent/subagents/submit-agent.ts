@@ -13,7 +13,8 @@ import type { TSchema } from "typebox";
 import { invalidInputResult, toToolResult } from "../tool-execute.ts";
 import type { ModelRole } from "../../../config.ts";
 import type { PiEngine } from "../models.ts";
-import { runSubagent } from "./pi-run.ts";
+import type { RunAcpBinary } from "../antigravity/acp-agent.ts";
+import { runSubagent, subagentEngine } from "./pi-run.ts";
 import { healToolRecord } from "../tools/heal.ts";
 import { healEncodedArguments } from "../../core/argument-heal.ts";
 
@@ -56,7 +57,11 @@ export async function runSubmitAgent<T>(opts: {
 	systemPrompt: string;
 	prompt: string;
 	engine: PiEngine | undefined;
+	/** Offline native ACP fixture seam for tests. */
+	runAcp?: RunAcpBinary;
 	signal: AbortSignal | undefined;
+	/** Billed usage callback (receives native ACP prompt usage and non-native admitted steps once). */
+	onUsage?: (usage: Usage, model: string) => void;
 	onStep: (usage: Usage, model: string, step: number, finishReason: string, tools: string) => void;
 	neverSubmitted: string;
 	/** Extra tools beside the submit call (the auditor's graph-exploration
@@ -76,6 +81,7 @@ export async function runSubmitAgent<T>(opts: {
 	 *  the model can correct its submission. null = accept. */
 	validate?: (value: T) => string | null;
 }): Promise<T> {
+	const engine = subagentEngine(opts.role, opts.engine);
 	let submitted: T | undefined;
 	const result = await runSubagent(
 		[
@@ -107,12 +113,14 @@ export async function runSubmitAgent<T>(opts: {
 		],
 		{
 			role: opts.role,
-			engine: opts.engine,
+			engine,
+			runAcp: opts.runAcp,
 			systemPrompt: opts.systemPrompt,
 			prompt: opts.prompt,
 			maxTurns: opts.maxTurns,
 			abortSignal: opts.signal,
 			chatId: opts.chatId,
+			onUsage: opts.onUsage ? (usage) => opts.onUsage!(usage, `${engine.model.provider}:${engine.model.id}`) : undefined,
 			onAssistantMessage: (message, step) =>
 				opts.onStep(
 					message.usage,

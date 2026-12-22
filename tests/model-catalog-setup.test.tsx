@@ -98,7 +98,7 @@ test("cold Antigravity discovery hydrates independently, coalesces status reader
 	await act(async () => snapshot.refresh());
 	await answer(1, cold);
 	assert.equal(antigravityRequests.length, 1, "concurrent status readers share one probe");
-	await act(async () => antigravityRequests[0]!.resolve(Response.json({ state: "meets-minimum", version: "1.5.28", minimumVersion: "1.5.28", modelCount: 1 })));
+	await act(async () => antigravityRequests[0]!.resolve(Response.json({ state: "meets-minimum", version: "1.6.1", minimumVersion: "1.6.1", modelCount: 1 })));
 	assert.equal((await status).modelCount, 1);
 	assert.equal(requests.length, 3);
 	const next = { ...cold, models: [...cold.models, { ...a, id: "native-fixture", provider: "antigravity", cost: null }] };
@@ -121,7 +121,7 @@ test("explicit remote refresh publishes a cold catalog and hydrates Antigravity 
 	assert.equal(antigravityRequests.length, 1, "the accepted POST starts native hydration");
 	const status = checkAntigravityStatus();
 	assert.equal(antigravityRequests.length, 1, "a concurrent status reader joins the POST's hydration");
-	await act(async () => antigravityRequests[0]!.resolve(Response.json({ state: "meets-minimum", version: "1.5.28", minimumVersion: "1.5.28", modelCount: 1 })));
+	await act(async () => antigravityRequests[0]!.resolve(Response.json({ state: "meets-minimum", version: "1.6.1", minimumVersion: "1.6.1", modelCount: 1 })));
 	assert.equal((await status).modelCount, 1);
 	assert.equal(requests.length, 2);
 	await answer(1, { ...cold, models: [...cold.models, { ...a, id: "native-fixture", provider: "antigravity", cost: null }] });

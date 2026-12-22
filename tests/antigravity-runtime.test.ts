@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +17,8 @@ import { readTool } from "../src/agent/tools/read.ts";
 import { questionResult } from "../src/agent/tool-execute.ts";
 import { newAnswerResult, newGraphContextMessage, toLlmMessages } from "../src/core/native-messages.ts";
 import { newCompactionMarker } from "../src/core/compaction.ts";
-import { createAcpFrontendAgent, closeLiveAcpSession, commitLiveAcpSession, hasEphemeralAcpResume, verifyAcpResumePrefix, type AcpFrontendOptions, type RunAcpBinary } from "../src/agent/antigravity/acp-agent.ts";
+import { ACP_ARGS, createAcpFrontendAgent, closeLiveAcpSession, commitLiveAcpSession, hasEphemeralAcpResume, verifyAcpResumePrefix, type AcpFrontendOptions, type RunAcpBinary } from "../src/agent/antigravity/acp-agent.ts";
+import { ACP_CUSTOM_AGENT_MARKDOWN, ACP_CUSTOM_AGENT_NAME, ACP_CUSTOM_AGENT_RELATIVE_PATH } from "../src/agent/antigravity/custom-agent.ts";
 import { modelFromAntigravityOffer } from "../src/agent/antigravity/catalog.ts";
 import { AcpClient } from "../src/agent/antigravity/acp-client.ts";
 import { ANTIGRAVITY_MAX_PROMPT_BYTES } from "../src/agent/antigravity/prompt-budget.ts";
@@ -39,7 +40,7 @@ const model = modelFromAntigravityOffer({ id: "gemini-4-neon", name: "Gemini Neo
 const offer = { configOptions: [{ id: "model", type: "select", currentValue: model.id, options: [{ value: model.id, name: model.name }] }] };
 type Request = { id?: number; method: string; params?: Record<string, unknown> };
 type RequestPermission = (toolCall: object, sessionId?: string) => Promise<unknown>;
-function fakeAgy(handle: (message: Request, respond: (result: unknown, id?: number) => void, update: (update: unknown, sessionId?: string) => void, requestPermission: RequestPermission) => void | Promise<void>, sessionId = "native-session", initialize: boolean | Promise<void> = true, capabilities: object = { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, list = true, version = "1.5.28", faults: { earlyCall?: "valid" | "missing-id"; closeResponse?: unknown; closeFault?: "eof" | "timeout" | "error"; cancelFault?: "eof" | "error"; lateCloseUpdate?: boolean; eofAfterPrompt?: boolean; stubborn?: boolean; initialConfigOptions?: readonly object[] } = {}) {
+function fakeAgy(handle: (message: Request, respond: (result: unknown, id?: number) => void, update: (update: unknown, sessionId?: string) => void, requestPermission: RequestPermission) => void | Promise<void>, sessionId = "native-session", initialize: boolean | Promise<void> = true, capabilities: object = { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, list = true, version = "1.6.1", faults: { earlyCall?: "valid" | "missing-id"; closeResponse?: unknown; closeFault?: "eof" | "timeout" | "error"; cancelFault?: "eof" | "error"; lateCloseUpdate?: boolean; eofAfterPrompt?: boolean; stubborn?: boolean; initialConfigOptions?: readonly object[] } = {}) {
 	const observed: Request[] = [];
 	const events = new EventEmitter();
 	let processes = 0;
@@ -648,6 +649,7 @@ for (const kind of ["denied", "denied then reply", "different session", "denied 
 			assert.deepEqual(setups.map(req => req.method), ["session/new", "session/resume"]);
 			assert.deepEqual(setups[0]?.params?._meta, setups[1]?.params?._meta);
 			assert.match(JSON.stringify(setups[0]?.params?._meta), /Tutor.*For learner files, use the LearnHarness file tools/);
+			assert.doesNotMatch(JSON.stringify(setups[0]?.params?._meta), /shell command/i);
 		}
 	} finally { await closeLiveAcpSession(chatId); }
 });
@@ -698,7 +700,7 @@ test("native readiness requires a fresh authenticated list of every registered t
 
 test("an authenticated setup tool call permanently prevents native prompt despite a later tool list", { timeout: 5000 }, async () => {
 	for (const earlyCall of ["valid", "missing-id"] as const) {
-		const fixture = fakeAgy(() => {}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, true, "1.5.28", { earlyCall });
+		const fixture = fakeAgy(() => {}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1", { earlyCall });
 		const chatId = `runtime-early-call-${earlyCall}`;
 		try {
 			const wrapped = createAcpFrontendAgent(new Agent({ initialState: { model, systemPrompt: "Tutor", tools: [askUserQuestionTool], thinkingLevel: "off" }, streamFn: rejectAntigravityStream }), { chatId, runAcp: fixture.run });
@@ -716,7 +718,7 @@ test("an authenticated setup tool call permanently prevents native prompt despit
 test("advertised native session close must acknowledge clean settlement before publishing a reference", { timeout: 5000 }, async () => {
 	const fixture = fakeAgy((message, respond, update) => {
 		if (message.method === "session/prompt") { update(text("answer")); respond({ stopReason: "end_turn" }); }
-	}, "native-session", true, { sessionCapabilities: { resume: {}, close: {} } }, true, "1.5.28", { closeResponse: null });
+	}, "native-session", true, { sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1", { closeResponse: null });
 	const chatId = "runtime-close-refusal";
 	try {
 		const wrapped = agent({ chatId, runAcp: fixture.run });
@@ -754,7 +756,7 @@ test("resumable native runs require advertised close capability; one-shot may om
 test("successful prompt followed by transport EOF before close cannot report success", { timeout: 5000 }, async () => {
 	const fixture = fakeAgy((message, respond, update) => {
 		if (message.method === "session/prompt") { update(text("answer")); respond({ stopReason: "end_turn" }); }
-	}, "native-session", true, { sessionCapabilities: { resume: {}, close: {} } }, true, "1.5.28", { eofAfterPrompt: true });
+	}, "native-session", true, { sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1", { eofAfterPrompt: true });
 	const chatId = "runtime-prompt-then-eof";
 	let promptSucceeded = false;
 	try {
@@ -777,7 +779,7 @@ test("native close EOF, timeout and error ACK are current-turn errors with no re
 	for (const closeFault of ["eof", "timeout", "error"] as const) {
 		const fixture = fakeAgy((message, respond, update) => {
 			if (message.method === "session/prompt") { update(text("answer")); respond({ stopReason: "end_turn" }); }
-		}, "native-session", true, { sessionCapabilities: { resume: {}, close: {} } }, true, "1.5.28", { closeFault });
+		}, "native-session", true, { sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1", { closeFault });
 		const chatId = `runtime-close-${closeFault}`;
 		try {
 			const wrapped = agent({ chatId, runAcp: fixture.run });
@@ -796,7 +798,7 @@ test("native close EOF, timeout and error ACK are current-turn errors with no re
 test("unconfirmed native writer retirement is a visible error even for a one-shot run", { timeout: 7000 }, async () => {
 	const fixture = fakeAgy((message, respond, update) => {
 		if (message.method === "session/prompt") { update(text("answer")); respond({ stopReason: "end_turn" }); }
-	}, "native-session", true, { sessionCapabilities: { close: {} } }, true, "1.5.28", { stubborn: true });
+	}, "native-session", true, { sessionCapabilities: { close: {} } }, true, "1.6.1", { stubborn: true });
 	try {
 		const wrapped = agent({ runAcp: fixture.run });
 		await wrapped.prompt("task");
@@ -872,7 +874,7 @@ test("owned POSIX ACP group retirement waits for its worker", { skip: process.pl
 });
 
 test("native runtime rejects older, malformed and minimum-prerelease identity versions even when capabilities match", async () => {
-	for (const version of ["1.5.27", "1.5.28-rc.1", "unknown but 1.5.28", "1.5.28oops"]) {
+	for (const version of ["1.6.0", "1.6.1-rc.1", "unknown but 1.6.1", "1.6.1oops"]) {
 		const fixture = fakeAgy(() => {}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } }, true, version);
 		const wrapped = agent({ runAcp: fixture.run });
 		await wrapped.prompt("task");
@@ -972,7 +974,7 @@ test("a successful app stop tool requires a confirmed allowed native terminal re
 			promptId = message.id;
 			const server = (fixture.observed.find(request => request.method === "session/new")!.params!.mcpServers as Array<{ url: string; headers: Array<{ name: string; value: string }> }>)[0]!;
 			await fetch(server.url, { method: "POST", headers: { "Content-Type": "application/json", ...Object.fromEntries(server.headers.map(header => [header.name, header.value])) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ask_user_question", arguments: { question: "A durable question" } } }) });
-		}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, true, "1.5.28", { cancelFault: item.cancelFault, lateCloseUpdate: item.lateWork === "during-close" });
+		}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1", { cancelFault: item.cancelFault, lateCloseUpdate: item.lateWork === "during-close" });
 		const chatId = `runtime-stop-tool-${item.name}`;
 		try {
 			const wrapped = createAcpFrontendAgent(new Agent({ initialState: { model, systemPrompt: "Tutor", tools: [askUserQuestionTool], thinkingLevel: "off" }, streamFn: rejectAntigravityStream }), { ...(item.oneShot ? {} : { chatId }), runAcp: fixture.run });
@@ -1347,7 +1349,7 @@ test("durable handoff cannot fall back after an unconfirmed resume process retir
 	});
 	const stubborn = fakeAgy(message => {
 		if (message.method === "session/resume") throw new Error("Session expired");
-	}, "native-session", true, { sessionCapabilities: { resume: {}, close: {} } }, true, "1.5.28", { stubborn: true });
+	}, "native-session", true, { sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1", { stubborn: true });
 	const chatId = "runtime-unretired-resume-attempt";
 	try {
 		const first = agent({ chatId, runAcp: fixture.run, invalidateResume() {} });
@@ -1520,4 +1522,284 @@ test("tool-free native agent preserves native occupancy and actual usage; ignore
 	assert.equal((result as { cliContextUsed?: number }).cliContextUsed, 700);
 	assert.equal(result.usage.input, 10);
 	assert.equal(result.usage.output, 5);
+});
+
+test("ACP_ARGS and runAcp include --agent learnharness and write the custom agent profile before spawn for new and resumed sessions", { timeout: 5000 }, async () => {
+	const flag = ACP_ARGS.indexOf("--agent");
+	assert.ok(flag >= 0, "expected --agent in ACP_ARGS");
+	assert.equal(ACP_ARGS[flag + 1], ACP_CUSTOM_AGENT_NAME);
+
+	const fixture = fakeAgy((message, respond, update) => {
+		if (message.method === "session/resume") respond(offer);
+		if (message.method === "session/prompt") { update(text("answer")); respond({ stopReason: "end_turn" }); }
+	});
+	const observedArgs: string[][] = [];
+	const observedProfiles: string[] = [];
+	const runAcp: RunAcpBinary = (args, options) => {
+		observedArgs.push([...args]);
+		observedProfiles.push(readFileSync(join(options.cwd, ...ACP_CUSTOM_AGENT_RELATIVE_PATH), "utf8"));
+		return fixture.run(args, options);
+	};
+	const chatId = "runtime-custom-agent-spawn";
+	try {
+		const first = agent({ chatId, runAcp });
+		await first.prompt("one");
+		const saved = transcript(first.state.messages);
+		const reference = commitLiveAcpSession(chatId, saved);
+		assert.ok(reference);
+
+		const profilePath = join(scratchPath(chatId), ...ACP_CUSTOM_AGENT_RELATIVE_PATH);
+		await writeFile(profilePath, "stale custom agent profile", { mode: 0o600 });
+
+		const second = agent({ chatId, runAcp, resume: reference, invalidateResume() {} }, [...saved, user("two")]);
+		await second.continue();
+		assert.equal(fixture.observed.filter(request => request.method === "session/new").length, 1);
+		assert.equal(fixture.observed.filter(request => request.method === "session/resume").length, 1);
+		assert.equal(observedArgs.length, 2);
+		for (const args of observedArgs) {
+			const idx = args.indexOf("--agent");
+			assert.ok(idx >= 0, "expected --agent in runAcp args");
+			assert.equal(args[idx + 1], ACP_CUSTOM_AGENT_NAME);
+			assert.deepEqual(args, ACP_ARGS);
+		}
+		assert.deepEqual(observedProfiles, [ACP_CUSTOM_AGENT_MARKDOWN, ACP_CUSTOM_AGENT_MARKDOWN]);
+	} finally { await closeLiveAcpSession(chatId); }
+});
+
+test("custom agent profile write failure preserves existing antigravityResume and skips beforeExternalInputMutation", { timeout: 5000 }, async () => {
+	let initialPrompt: number | undefined;
+	const fixture = fakeAgy(async (message, respond) => {
+		if (message.method === "session/cancel") { respond({ stopReason: "cancelled" }, initialPrompt); return; }
+		if (message.method !== "session/prompt") return;
+		initialPrompt = message.id;
+		const server = (fixture.observed.find(request => request.method === "session/new")!.params!.mcpServers as Array<{ url: string; headers: Array<{ name: string; value: string }> }>)[0]!;
+		const response = await fetch(server.url, { method: "POST", headers: { "Content-Type": "application/json", ...Object.fromEntries(server.headers.map(header => [header.name, header.value])) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "external_input", arguments: {} } }) });
+		assert.equal((await response.json()).result?.isError, false);
+	});
+	const chatId = "runtime-custom-agent-failure";
+	const restoredScope = "runtime-custom-agent-failure-restored";
+	const owner = "plugin:custom-agent-failure:record";
+	const agentsPath = join(scratchPath(owner), ".agents");
+	const inputTool = { name: "external_input", label: "Input", description: "Input", parameters: Type.Object({}), execute: async () => ({ content: [], details: null, terminate: true }) };
+	const build = (options: AcpFrontendOptions, messages: AgentMessage[] = []) => createAcpFrontendAgent(new Agent({ initialState: { model, systemPrompt: "Tutor", messages, tools: [inputTool], thinkingLevel: "off" }, streamFn: rejectAntigravityStream }), { chatId, resumeOwner: owner, runAcp: fixture.run, externalInputToolNames: [inputTool.name], ...options });
+	try {
+		const first = build({});
+		await first.prompt("request input");
+		const canonical = transcript(first.state.messages).filter(message => message.role !== "toolResult");
+		const assistant = canonical.at(-1);
+		assert.ok(assistant?.role === "assistant");
+		const call = assistant.content.find(block => block.type === "toolCall");
+		assert.ok(call?.type === "toolCall");
+		const pending = { toolCallId: call.id, toolName: call.name };
+		const ref = commitLiveAcpSession(chatId, canonical, pending);
+		assert.ok(ref);
+		await closeLiveAcpSession(chatId);
+
+		await rm(agentsPath, { recursive: true, force: true });
+		await writeFile(agentsPath, "blocker");
+
+		let invalidated = false;
+		let mutationCalls = 0;
+		const answer = { role: "toolResult" as const, ...pending, content: [{ type: "text" as const, text: "external answer" }], details: null, isError: false, timestamp: Date.now() };
+		const blocked = build({
+			chatId: restoredScope,
+			resume: ref,
+			pendingExternalInput: pending,
+			invalidateResume() { invalidated = true; },
+			beforeExternalInputMutation() { mutationCalls++; },
+		}, [...canonical, answer]);
+		await blocked.continue();
+
+		const final = blocked.state.messages.at(-1);
+		assert.ok(final?.role === "assistant" && final.stopReason === "error");
+		assert.match(final.errorMessage ?? "", /Antigravity.*custom agent/i);
+		assert.doesNotMatch(final.errorMessage ?? "", /\.agents|learnharness\.md/);
+		assert.equal(invalidated, false);
+		assert.equal(mutationCalls, 0);
+		assert.equal(fixture.processes(), 1);
+		assert.equal(await readFile(agentsPath, "utf8"), "blocker");
+	} finally {
+		await closeLiveAcpSession(chatId);
+		await closeLiveAcpSession(restoredScope);
+		await rm(agentsPath, { force: true });
+	}
+});
+
+test("superseded prompt rejection after an app stop tool waits for the latest prompt and reports only sanitized diagnostics", { timeout: 5000 }, async () => {
+	for (const outcome of ["latest-cancelled", "latest-rejected"] as const) {
+		const firstStarted = Promise.withResolvers<void>();
+		const rejectFirst = Promise.withResolvers<void>();
+		const rejectSecond = Promise.withResolvers<void>();
+		let firstPromptId: number | undefined;
+		let secondPromptId: number | undefined;
+		const fixture = fakeAgy(async (message, respond) => {
+			if (message.method === "session/cancel") {
+				rejectFirst.resolve();
+				// Wait briefly so the superseded rejection lands first.
+				await new Promise(resolve => setTimeout(resolve, 20));
+				if (outcome === "latest-cancelled") respond({ stopReason: "cancelled" }, secondPromptId);
+				else rejectSecond.resolve();
+				return;
+			}
+			if (message.method !== "session/prompt") return;
+			if (firstPromptId === undefined) {
+				firstPromptId = message.id;
+				firstStarted.resolve();
+				await rejectFirst.promise;
+				throw new Error("superseded secret /tmp/private");
+			}
+			secondPromptId = message.id;
+			const server = (fixture.observed.find(request => request.method === "session/new")!.params!.mcpServers as Array<{ url: string; headers: Array<{ name: string; value: string }> }>)[0]!;
+			await fetch(server.url, { method: "POST", headers: { "Content-Type": "application/json", ...Object.fromEntries(server.headers.map(header => [header.name, header.value])) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ask_user_question", arguments: { question: "Confirm?" } } }) });
+			if (outcome === "latest-rejected") {
+				await rejectSecond.promise;
+				throw new Error("secret C:\\Users\\foo token=xyz");
+			}
+		}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1");
+		const chatId = `runtime-superseded-stop-${outcome}`;
+		try {
+			const wrapped = createAcpFrontendAgent(new Agent({ initialState: { model, systemPrompt: "Tutor", tools: [askUserQuestionTool], thinkingLevel: "off" }, streamFn: rejectAntigravityStream, steeringMode: "all" }), { chatId, runAcp: fixture.run });
+			const running = wrapped.prompt("Start");
+			await firstStarted.promise;
+			wrapped.steer(user("follow-up"));
+			await running;
+			const messages = transcript(wrapped.state.messages);
+			const final = messages.at(-1);
+			const canonical = messages.filter(message => message.role !== "toolResult");
+			assert.equal(prompts(fixture).length, 2);
+			if (outcome === "latest-cancelled") {
+				assert.ok(final?.role === "toolResult" && !final.isError, "latest cancelled confirmation succeeds despite superseded rejection");
+				assert.ok(commitLiveAcpSession(chatId, canonical));
+			} else {
+				assert.ok(final?.role === "assistant" && final.stopReason === "error");
+				assert.match(final.errorMessage ?? "", /did not confirm the application-ended native turn.*\(session\/prompt ACP error -32603\)$/);
+				assert.doesNotMatch(final.errorMessage ?? "", /secret|token=|Users|private/);
+				assert.equal(commitLiveAcpSession(chatId, canonical), undefined);
+			}
+		} finally { await closeLiveAcpSession(chatId); }
+	}
+});
+
+test("APP_STOP_UNCONFIRMED appends sanitized error and stopReason diagnostics without leaking vendor text", { timeout: 10_000 }, async () => {
+	const cases: Array<{ name: string; cancelFault?: "eof" | "error"; reason?: string; expected: RegExp }> = [
+		{ name: "eof", cancelFault: "eof", expected: /\(closed\)$/ },
+		{ name: "acp-error", cancelFault: "error", expected: /\(session\/prompt ACP error -32603\)$/ },
+		{ name: "refusal", reason: "refusal", expected: /\(stopReason: refusal\)$/ },
+		{ name: "missing", reason: "", expected: /\(stopReason: missing\)$/ },
+		{ name: "invalid", reason: "bad reason /secret/path", expected: /\(stopReason: invalid\)$/ },
+	];
+	for (const item of cases) {
+		let promptId: number | undefined;
+		const fixture = fakeAgy(async (message, respond) => {
+			if (message.method === "session/cancel" && item.reason !== undefined) {
+				respond(item.reason === "" ? {} : { stopReason: item.reason }, promptId);
+				return;
+			}
+			if (message.method !== "session/prompt") return;
+			promptId = message.id;
+			const server = (fixture.observed.find(request => request.method === "session/new")!.params!.mcpServers as Array<{ url: string; headers: Array<{ name: string; value: string }> }>)[0]!;
+			await fetch(server.url, { method: "POST", headers: { "Content-Type": "application/json", ...Object.fromEntries(server.headers.map(header => [header.name, header.value])) }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ask_user_question", arguments: { question: "Question" } } }) });
+		}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1", { cancelFault: item.cancelFault });
+		const chatId = `runtime-stop-diag-${item.name}`;
+		try {
+			const wrapped = createAcpFrontendAgent(new Agent({ initialState: { model, systemPrompt: "Tutor", tools: [askUserQuestionTool], thinkingLevel: "off" }, streamFn: rejectAntigravityStream }), { chatId, runAcp: fixture.run });
+			await wrapped.prompt("Ask");
+			const final = transcript(wrapped.state.messages).at(-1);
+			assert.ok(final?.role === "assistant" && final.stopReason === "error");
+			assert.match(final.errorMessage ?? "", /did not confirm the application-ended native turn/);
+			assert.match(final.errorMessage ?? "", item.expected, item.name);
+			assert.doesNotMatch(final.errorMessage ?? "", /secret|\/path/);
+		} finally { await closeLiveAcpSession(chatId); }
+	}
+});
+
+test("pending steers in onToolResponse do not hijack a queued sibling tool call or overlap an active prompt for subagent steers", { timeout: 5000 }, async () => {
+	// 1. Queued sibling ask_user_question behind visual_sim is not hijacked even by a user steer.
+	{
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let promptId: number | undefined;
+		let wrapped!: ReturnType<typeof createAcpFrontendAgent>;
+		const visualSim = {
+			name: "visual_sim", label: "visual_sim", description: "Sim", parameters: Type.Object({}),
+			execute: async () => {
+				entered.resolve();
+				wrapped.steer(user("queued user steer"));
+				await release.promise;
+				return { content: [{ type: "text" as const, text: "Dispatched" }], details: {} };
+			},
+		};
+		const fixture = fakeAgy(async (message, respond) => {
+			if (message.method === "session/cancel") { respond({ stopReason: "cancelled" }, promptId); return; }
+			if (message.method !== "session/prompt") return;
+			promptId = message.id;
+			const server = (fixture.observed.find(request => request.method === "session/new")!.params!.mcpServers as Array<{ url: string; headers: Array<{ name: string; value: string }> }>)[0]!;
+			const headers = { "Content-Type": "application/json", ...Object.fromEntries(server.headers.map(header => [header.name, header.value])) };
+			const firstCall = fetch(server.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "visual_sim", arguments: {} } }) });
+			await entered.promise;
+			const secondCall = fetch(server.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ask_user_question", arguments: { question: "Next?" } } }) });
+			await new Promise(resolve => setTimeout(resolve, 20));
+			release.resolve();
+			await Promise.all([firstCall, secondCall]);
+		}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1");
+		const chatId = "runtime-sibling-user-steer";
+		try {
+			wrapped = createAcpFrontendAgent(new Agent({ initialState: { model, systemPrompt: "Tutor", tools: [visualSim, askUserQuestionTool], thinkingLevel: "off" }, streamFn: rejectAntigravityStream, steeringMode: "all" }), { chatId, runAcp: fixture.run });
+			await wrapped.prompt("Teach");
+			assert.equal(prompts(fixture).length, 1, "queued sibling call must not be hijacked by a second session/prompt");
+			const messages = transcript(wrapped.state.messages);
+			assert.ok(messages.some(message => message.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name === "ask_user_question")));
+			assert.ok(commitLiveAcpSession(chatId, messages.filter(message => !(message.role === "toolResult" && message.toolName === "ask_user_question"))));
+		} finally { await closeLiveAcpSession(chatId); }
+	}
+
+	// 2. Automatic subagent-steer is deferred past onToolResponse even when no sibling call is queued yet,
+	//    preventing overlap before a subsequent quiz call, and still flushes at stopReason="stop".
+	for (const finishWith of ["question", "end_turn"] as const) {
+		let promptId: number | undefined;
+		let wrapped!: ReturnType<typeof createAcpFrontendAgent>;
+		const visualSim = {
+			name: "visual_sim", label: "visual_sim", description: "Sim", parameters: Type.Object({}),
+			execute: async () => {
+				wrapped.steer({ role: "custom", customType: "subagent-steer", content: "figure failed", display: true, details: {}, timestamp: Date.now() } as AgentMessage);
+				return { content: [{ type: "text" as const, text: "Dispatched" }], details: {} };
+			},
+		};
+		const fixture = fakeAgy(async (message, respond, update) => {
+			if (message.method === "session/cancel") { respond({ stopReason: "cancelled" }, promptId); return; }
+			if (message.method !== "session/prompt") return;
+			if (promptId === undefined) {
+				promptId = message.id;
+				const server = (fixture.observed.find(request => request.method === "session/new")!.params!.mcpServers as Array<{ url: string; headers: Array<{ name: string; value: string }> }>)[0]!;
+				const headers = { "Content-Type": "application/json", ...Object.fromEntries(server.headers.map(header => [header.name, header.value])) };
+				await fetch(server.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "visual_sim", arguments: {} } }) });
+				await new Promise(resolve => setTimeout(resolve, 25));
+				assert.equal(prompts(fixture).length, 1, "subagent-steer must not overlap request1 in onToolResponse");
+				if (finishWith === "question") {
+					await fetch(server.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ask_user_question", arguments: { question: "After visual?" } } }) });
+				} else {
+					update(text("Continuing"));
+					respond({ stopReason: "end_turn" }, promptId);
+				}
+			} else {
+				update(text("Handled figure failure"));
+				respond({ stopReason: "end_turn" });
+			}
+		}, "native-session", true, { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {}, close: {} } }, true, "1.6.1");
+		const chatId = `runtime-subagent-steer-${finishWith}`;
+		try {
+			wrapped = createAcpFrontendAgent(new Agent({ initialState: { model, systemPrompt: "Tutor", tools: [visualSim, askUserQuestionTool], thinkingLevel: "off" }, streamFn: rejectAntigravityStream, steeringMode: "all" }), { chatId, runAcp: fixture.run });
+			await wrapped.prompt("Teach");
+			const messages = transcript(wrapped.state.messages);
+			if (finishWith === "question") {
+				assert.equal(prompts(fixture).length, 1);
+				assert.equal(messages.some(message => message.role === "custom"), false, "parked subagent-steer stays out of transcript behind posed question");
+				assert.ok(commitLiveAcpSession(chatId, messages.filter(message => !(message.role === "toolResult" && message.toolName === "ask_user_question"))));
+			} else {
+				assert.equal(prompts(fixture).length, 2, "deferred subagent-steer flushes cleanly once request1 ends at stopReason=stop");
+				assert.ok(messages.some(message => message.role === "custom"));
+				assert.ok(commitLiveAcpSession(chatId, messages));
+			}
+		} finally { await closeLiveAcpSession(chatId); }
+	}
 });

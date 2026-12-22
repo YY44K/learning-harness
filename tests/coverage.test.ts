@@ -10,9 +10,11 @@ import {
 	batchTag,
 	coverageOf,
 	coverageSlots,
+	estimateTextTokens,
 	messageFingerprint,
 	messageViewLines,
 	teacherProseBlocks,
+	viewTokens,
 } from "../src/core/coverage.ts";
 import type { CoverageEntry } from "../src/core/contracts/graph.ts";
 
@@ -235,6 +237,51 @@ describe("batchTag — deterministic, ref-stable, mutation-sensitive", () => {
 		const slots = coverageSlots([teacher("m1", "aaaa"), teacher("m2", "bbbb")]);
 		const mutated = coverageSlots([teacher("m1", "aaaa!"), teacher("m2", "bbbb")]);
 		assert.notEqual(batchTag(slots), batchTag(mutated));
+	});
+});
+
+describe("estimateTextTokens / viewTokens — CJK-aware heuristic", () => {
+	it("returns 0 for empty input and keeps exact chars/4 for pure ASCII and below-10% CJK text", () => {
+		assert.equal(estimateTextTokens(""), 0);
+		assert.equal(viewTokens([]), 0);
+		assert.equal(estimateTextTokens("a".repeat(41)), 11);
+		// 3 / 40 = 7.5% CJK (< 10%): stays at Math.ceil(40 / 4) = 10, not utf8Bytes/4 (12).
+		const lowCjk = "你好啊" + "a".repeat(37);
+		assert.equal(lowCjk.length, 40);
+		assert.equal(estimateTextTokens(lowCjk), 10);
+		assert.equal(viewTokens(["a".repeat(20), "b".repeat(20)]), Math.ceil(41 / 4));
+	});
+
+	it("switches to UTF-8 bytes/4 once CJK share reaches 10% across Han, Kana, Hangul and punctuation", () => {
+		// 4 / 40 = 10% CJK (exact boundary): (4*3 + 36) / 4 = 12, vs chars/4 = 10.
+		const atThreshold = "你好世界" + "a".repeat(36);
+		assert.equal(estimateTextTokens(atThreshold), 12);
+
+		for (const sample of [
+			"这是一个用于测试中文覆盖率估算的句子。",
+			"これは日本語のトークン数推定テストです。",
+			"한국어 토큰 추정 테스트 문장입니다.",
+		]) {
+			assert.equal(estimateTextTokens(sample), Math.ceil(Buffer.byteLength(sample, "utf8") / 4));
+			assert.ok(estimateTextTokens(sample) > Math.ceil(sample.length / 4));
+		}
+
+		// Surrogate-pair Extension B ideographs: 10 code points, 20 UTF-16 units, 40 UTF-8 bytes -> 10 tok.
+		const extB = "𠀀".repeat(10);
+		assert.equal(estimateTextTokens(extB), 10);
+	});
+
+	it("splits high-CJK transcripts under batchRuns when chars/4 would leave them in one batch", () => {
+		const prose = "微积分基本定理联系了导数与定积分。".repeat(120); // 2040 chars, 6120 bytes -> ~1530 tok each
+		const messages = [teacher("c1", prose), teacher("c2", prose), teacher("c3", prose), teacher("c4", prose)];
+		assert.ok(Math.ceil((prose.length * 4) / 4) < 4096, "fixture would have fit in one chars/4 batch");
+		const cov = coverageOf(messages, [], "chat-cjk");
+		assert.ok(cov.uncoveredTokens > 4096);
+		const runs = batchRuns(cov.slots, cov.uncovered, 4096);
+		assert.deepEqual(
+			runs.map((run) => run.map((s) => s.message.id)),
+			[["c1", "c2"], ["c3", "c4"]],
+		);
 	});
 });
 

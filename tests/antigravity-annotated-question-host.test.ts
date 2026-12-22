@@ -27,7 +27,7 @@ const codingInput = { type: "check", nodeId: "node", question: "Write a function
 writeFileSync(script, `
 const fs = require('node:fs');
 const record = value => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({pid:process.pid,...value})+'\\n');
-if(process.argv.includes('--version')) {record({method:'--version'});console.log('1.5.28');process.exit();}
+if(process.argv.includes('--version')) {record({method:'--version'});console.log('1.6.1');process.exit();}
 const rl = require('node:readline').createInterface({input:process.stdin});
 const send = obj => process.stdout.write(JSON.stringify(obj)+'\\n');
 let server, resumed;
@@ -36,7 +36,7 @@ const tool = async (name,args) => (await (await fetch(server.url,{method:'POST',
 rl.on('line', async line => {
  const {id,method,params}=JSON.parse(line); record({method,...(method==='session/prompt'?{prompt:params.prompt}:{} )});
  const reply = result => send({jsonrpc:'2.0',id,result});
- if(method==='initialize') reply({protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:'1.5.28'},agentCapabilities:{promptCapabilities:{image:true},mcpCapabilities:{http:true},sessionCapabilities:{resume:{},close:{}}}});
+ if(method==='initialize') reply({protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:'1.6.1'},agentCapabilities:{promptCapabilities:{image:true},mcpCapabilities:{http:true},sessionCapabilities:{resume:{},close:{}}}});
  else if(method==='session/new'||method==='session/resume') {
   resumed=method==='session/resume';server=params.mcpServers?.[0];
   if(resumed && fs.existsSync(${JSON.stringify(expireResume)})) {

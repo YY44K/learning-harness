@@ -22,11 +22,20 @@
  */
 
 import assert from "node:assert/strict";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { after, describe, it } from "node:test";
+import { Type } from "typebox";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall, type FauxResponseStep, type ToolCall, type Usage } from "@earendil-works/pi-ai";
+import type { RunAcpBinary } from "../src/agent/antigravity/acp-agent.ts";
+import { modelFromAntigravityOffer } from "../src/agent/antigravity/catalog.ts";
+import { rejectAntigravityStream } from "../src/agent/antigravity/provider.ts";
 import type { PiEngine } from "../src/agent/models.ts";
+import { runSubmitAgent } from "../src/agent/subagents/submit-agent.ts";
 import type { LhMessage } from "../src/core/native-messages.ts";
 import { newPlanBlockMessage } from "../src/core/native-messages.ts";
 import { projectView as projectNative } from "../src/core/view.ts";
@@ -44,6 +53,7 @@ import type {
 import type { GraphStore } from "../src/core/ports.ts";
 import {
 	abortExtraction,
+	callUsage,
 	clearExtractionError,
 	createExtractionPipeline,
 	extractionError,
@@ -3044,5 +3054,133 @@ describe("formatExtractionError, lastError lifecycle, and 200-entry LRU (#934)",
 		assert.ok(errMap.size <= 200, `error map capped at 200 (got ${errMap.size})`);
 		for (let i = 0; i < 200; i++) clearExtractionError(`lru_dummy_${i}`);
 		clearExtractionError(lastChat);
+	});
+});
+
+describe("runSubmitAgent — usage forwarding for native ACP and non-native providers", () => {
+	it("records native Antigravity onUsage once even when the toolUse assistant message carries zero usage", { timeout: 5_000 }, async () => {
+		const model = modelFromAntigravityOffer({ id: "gemini-4-neon", name: "Gemini Neon" });
+		const offer = { configOptions: [{ id: "model", type: "select", currentValue: model.id, options: [{ value: model.id, name: model.name }] }] };
+		const expectedAcpUsage = { inputTokens: 1200, outputTokens: 340, thoughtTokens: 60, cachedReadTokens: 200, cachedWriteTokens: 100 };
+		const runAcp: RunAcpBinary = () => {
+			const stdin = new PassThrough();
+			const stdout = new PassThrough();
+			const stderr = new PassThrough();
+			const rl = createInterface({ input: stdin, crlfDelay: Infinity });
+			const child = Object.assign(new EventEmitter(), {
+				stdin,
+				stdout,
+				stderr,
+				exitCode: null,
+				signalCode: null,
+				kill: () => {
+					child.exitCode = 0 as never;
+					rl.close();
+					stdout.end();
+					stderr.end();
+					child.emit("close", 0, null);
+					return true;
+				},
+			});
+			const send = (message: unknown) => {
+				if (!stdout.destroyed && !stdout.writableEnded) stdout.write(`${JSON.stringify(message)}\n`);
+			};
+			let promptId: number | undefined;
+			let mcpServer: { url: string; headers: Array<{ name: string; value: string }> } | undefined;
+			rl.on("line", (line) => {
+				const message = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> };
+				if (!message.method) return;
+				void (async () => {
+					if (message.method === "initialize") {
+						send({
+							jsonrpc: "2.0",
+							id: message.id,
+							result: {
+								protocolVersion: 1,
+								agentInfo: { name: "Antigravity ACP Server", version: "1.6.1" },
+								agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { close: {} } },
+							},
+						});
+					} else if (message.method === "session/new") {
+						mcpServer = (message.params?.mcpServers as Array<typeof mcpServer>)[0];
+						const headers = { "Content-Type": "application/json", ...Object.fromEntries(mcpServer!.headers.map((h) => [h.name, h.value])) };
+						const listRes = await fetch(mcpServer!.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: "list", method: "tools/list" }) });
+						assert.ok(Array.isArray((await listRes.json()).result?.tools));
+						send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "submit-usage", ...offer } });
+					} else if (message.method === "session/prompt") {
+						promptId = message.id;
+						const headers = { "Content-Type": "application/json", ...Object.fromEntries(mcpServer!.headers.map((h) => [h.name, h.value])) };
+						const callRes = await fetch(mcpServer!.url, {
+							method: "POST",
+							headers,
+							body: JSON.stringify({ jsonrpc: "2.0", id: "submit", method: "tools/call", params: { name: "submit", arguments: { value: "accepted" } } }),
+						});
+						assert.equal((await callRes.json()).result?.isError, false);
+					} else if (message.method === "session/cancel") {
+						send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled", usage: expectedAcpUsage } });
+					} else if (message.method === "session/close") {
+						send({ jsonrpc: "2.0", id: message.id, result: {} });
+					}
+				})();
+			});
+			return child as unknown as ChildProcessWithoutNullStreams;
+		};
+
+		const usageCalls: Array<{ usage: Usage; model: string }> = [];
+		const stepCalls: Array<{ usage: Usage; model: string }> = [];
+		const result = await runSubmitAgent<{ value: string }>({
+			role: "extractor",
+			toolName: "submit",
+			toolDescription: "Submit fixture",
+			parameters: Type.Object({ value: Type.String() }),
+			fill: (value) => value as { value: string },
+			systemPrompt: "Offline",
+			prompt: "Offline",
+			engine: { model, streamFn: rejectAntigravityStream },
+			runAcp,
+			signal: undefined,
+			onUsage: (usage, stampedModel) => usageCalls.push({ usage, model: stampedModel }),
+			onStep: (usage, stampedModel) => stepCalls.push({ usage, model: stampedModel }),
+			neverSubmitted: "Missing submission",
+		});
+
+		assert.deepEqual(result, { value: "accepted" });
+		assert.equal(stepCalls.length, 1);
+		assert.equal(stepCalls[0]!.usage.totalTokens, 0, "native toolUse message carries zero usage");
+		assert.equal(usageCalls.length, 1);
+		assert.equal(usageCalls[0]!.model, "antigravity:gemini-4-neon");
+		assert.deepEqual(callUsage(usageCalls[0]!.usage), {
+			inputTokens: 1200,
+			outputTokens: 400,
+			cacheReadTokens: 200,
+			cacheWriteTokens: 100,
+			cacheWrite1hTokens: 0,
+			reasoningTokens: 0,
+		});
+	});
+
+	it("records non-native admitted step usage exactly once via onUsage", async () => {
+		const usageCalls: Array<{ usage: Usage; model: string }> = [];
+		const stepCalls: Array<{ usage: Usage; model: string }> = [];
+		const result = await runSubmitAgent<{ value: string }>({
+			role: "auditor",
+			toolName: "submit",
+			toolDescription: "Submit fixture",
+			parameters: Type.Object({ value: Type.String() }),
+			fill: (value) => value as { value: string },
+			systemPrompt: "Offline",
+			prompt: "Offline",
+			engine: submitModel("submit", { value: "accepted" }),
+			signal: undefined,
+			onUsage: (usage, stampedModel) => usageCalls.push({ usage, model: stampedModel }),
+			onStep: (usage, stampedModel) => stepCalls.push({ usage, model: stampedModel }),
+			neverSubmitted: "Missing submission",
+		});
+
+		assert.deepEqual(result, { value: "accepted" });
+		assert.equal(stepCalls.length, 1);
+		assert.equal(usageCalls.length, 1);
+		assert.equal(usageCalls[0]!.model, "faux:faux-1");
+		assert.deepEqual(callUsage(usageCalls[0]!.usage), callUsage(stepCalls[0]!.usage));
 	});
 });

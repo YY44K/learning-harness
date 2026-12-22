@@ -7,6 +7,7 @@ import packageMetadata from "../../../package.json" with { type: "json" };
 import { externalCliEnv } from "../../core/auth-env.ts";
 import { AcpClient } from "./acp-client.ts";
 import { ANTIGRAVITY_API, ANTIGRAVITY_PROVIDER } from "./constants.ts";
+import { ACP_CUSTOM_AGENT_NAME, writeAcpCustomAgent } from "./custom-agent.ts";
 import { assertAntigravityRuntime } from "./installation.ts";
 import { acpEffortOption, acpModelOption, acpSessionId, effortLevelMap, setAdvertisedModel, type AcpOffer, type AcpSelect, type AcpSelectionClient } from "./model-selection.ts";
 
@@ -100,7 +101,8 @@ export async function probeAntigravityModels(binary: string, run: RunCatalogCli 
 	let client: AcpClient | undefined;
 	try {
 		signal?.throwIfAborted();
-		const child = run(binary, ["acp", "--stdio", "--include-default-customizations=false", "--sandbox"], { cwd, env: { ...externalCliEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "true" } });
+		await writeAcpCustomAgent(cwd);
+		const child = run(binary, ["acp", "--stdio", "--include-default-customizations=false", "--sandbox", "--agent", ACP_CUSTOM_AGENT_NAME], { cwd, env: { ...externalCliEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "true" } });
 		// Group ownership follows only our own detached spawn, not an injected
 		// runner. Retire its worker(s), not just the ACP supervisor.
 		client = new AcpClient(child, () => false, run === runCatalogCli);

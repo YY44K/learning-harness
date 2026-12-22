@@ -214,10 +214,8 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 	const pdf = input.pdf;
 	const maxIterations = opts.maxIterations;
 
-	const reason = headless.unavailableReason();
-	if (reason) {
-		return { svg: "", notes: `FAILED: ${reason}` };
-	}
+	// No Chrome gate (mirroring pdf-reader.ts): renderSvg is native now
+	// (@resvg/resvg-js) and PDF crops use pdfjs + @napi-rs/canvas in-process.
 
 	const tools = createVisualTools({ pdf: Boolean(pdf) });
 	const toolDeclarations = Object.values(tools);
@@ -372,14 +370,23 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 			opts.abortSignal?.throwIfAborted();
 			const acpSessionKey = `visual-maker:${sessionId}`;
 			const labels = { write_svg: "Write SVG", edit_svg: "Edit SVG", render_svg: "Render SVG", ...(pdf ? { crop_page: "Crop Page" } : {}) };
+			const pendingPreview: { current: { text: string; image: Preview } | null } = { current: null };
 			const agentTools: AgentTool<any, any>[] = Object.entries(labels).map(([name, label]) => ({
 				...tools[name]!, label,
 				execute: async (_id, args: Record<string, unknown>) => {
 					const outcome = await executeTool(name, args ?? {});
 					opts.abortSignal?.throwIfAborted();
 					if (outcome.kind === "text") return { content: [{ type: "text", text: outcome.text }], details: null, isError: outcome.text.startsWith("ERROR:") || outcome.text.startsWith("RENDER ERROR") };
-					const text = outcome.kind === "render" ? LOOK_MESSAGE : [cropText(outcome, true), cropLookMessage(outcome.width, outcome.height)].join("\n");
-					return { content: previewBlocks(text, outcome.image), details: null };
+					// agy 1.6.1 offloads large MCP tool-result images to disk instead of
+					// showing pixels inline; send previews in the next user session/prompt.
+					pendingPreview.current = {
+						text: outcome.kind === "render" ? LOOK_MESSAGE : cropLookMessage(outcome.width, outcome.height),
+						image: outcome.image,
+					};
+					const text = outcome.kind === "render"
+						? "Rendered — the image follows in the next message for inspection."
+						: cropText(outcome, false);
+					return { content: [{ type: "text", text }], details: null, terminate: true };
 				},
 			}));
 			let turns = 0;
@@ -434,27 +441,36 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 				}
 				if (errorMessage !== undefined) throw new Error(errorMessage);
 				const maxNudges = maxIterations === undefined ? 3 : Math.max(0, maxIterations - 1);
-				for (let nudge = 0; currentSvg && renderedSvg !== currentSvg && nudge < maxNudges &&
-					(maxIterations === undefined || turns < maxIterations); nudge++) {
-					if (!commitLiveAcpSession(acpSessionKey, agent.state.messages)) throw new Error("Antigravity visual maker's native continuation is not synchronized");
-					let png: Buffer;
-					try {
-						png = await render(currentSvg);
-					} catch (err) {
-						const msg = err instanceof Error ? err.message : String(err);
-						return { svg: "", notes: `FAILED: rendering the final SVG failed — ${msg}` };
+				let nudges = 0;
+				for (;;) {
+					if (maxIterations !== undefined && turns >= maxIterations) break;
+					let promptContent: ReturnType<typeof previewBlocks>;
+					if (pendingPreview.current) {
+						const preview = pendingPreview.current;
+						pendingPreview.current = null;
+						promptContent = previewBlocks(preview.text, preview.image);
+					} else if (currentSvg && renderedSvg !== currentSvg && nudges < maxNudges) {
+						nudges++;
+						let png: Buffer;
+						try {
+							png = await render(currentSvg);
+						} catch (err) {
+							const msg = err instanceof Error ? err.message : String(err);
+							return { svg: "", notes: `FAILED: rendering the final SVG failed — ${msg}` };
+						}
+						const image = await processImage(png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
+						opts.abortSignal?.throwIfAborted();
+						if (!image.ok) return { svg: "", notes: `FAILED: inspecting the final SVG failed — ${image.message}` };
+						opts.onActivity?.("render_svg: inspecting final render");
+						renderedSvg = currentSvg;
+						promptContent = previewBlocks(UNLOOKED_FINISH_MESSAGE, image);
+					} else {
+						break;
 					}
-					const image = await processImage(png, "image/png", { resizeOptions: engine.model.inputLimits?.images?.resize });
-					opts.abortSignal?.throwIfAborted();
-					if (!image.ok) return { svg: "", notes: `FAILED: inspecting the final SVG failed — ${image.message}` };
-					opts.onActivity?.("render_svg: inspecting final render");
-					renderedSvg = currentSvg;
+					if (!commitLiveAcpSession(acpSessionKey, agent.state.messages)) throw new Error("Antigravity visual maker's native continuation is not synchronized");
 					await agent.prompt({
 						role: "user",
-						content: [
-							{ type: "text", text: [UNLOOKED_FINISH_MESSAGE, ...image.hints].join("\n") },
-							{ type: "image", data: image.data, mimeType: image.mimeType },
-						],
+						content: promptContent,
 						timestamp: Date.now(),
 					});
 					if (aborted || opts.abortSignal?.aborted) {
@@ -473,7 +489,7 @@ export async function runVisualMaker(input: VisualMakerInput, opts: VisualMakerO
 						.join("")
 						.trim()
 					: "";
-				if (currentSvg && renderedSvg !== currentSvg) {
+				if ((currentSvg && renderedSvg !== currentSvg) || pendingPreview.current) {
 					return { svg: "", notes: `FAILED: iteration limit (${maxIterations ?? 4}) reached without a verified SVG.` };
 				}
 				return finish(currentSvg, finalText, learnerImage);

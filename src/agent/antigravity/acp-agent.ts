@@ -18,6 +18,7 @@ import { QUESTION_TOOLS } from "../../core/pending.ts";
 import { markUnadmittedUsage } from "../subscription-request-cycle.ts";
 import { AcpClient, type AcpContentBlock, type AcpPromptResult, type AcpUsage } from "./acp-client.ts";
 import { getAntigravityBinary } from "./binary.ts";
+import { ACP_CUSTOM_AGENT_NAME, writeAcpCustomAgent } from "./custom-agent.ts";
 import { selectAcpHistoryHandoff, type AcpHistoryHandoffOptions } from "./handoff.ts";
 import { antigravityRuntimeAllowed } from "./catalog.ts";
 import { AntigravityError } from "./constants.ts";
@@ -33,7 +34,7 @@ export type RunAcpBinaryOptions = { cwd: string; env: NodeJS.ProcessEnv };
 export type RunAcpBinary = (args: string[], options: RunAcpBinaryOptions) => ChildProcessWithoutNullStreams | null;
 
 const CANCEL_GRACE_MS = 5_000;
-export const ACP_ARGS = ["acp", "--stdio", "--include-default-customizations=false", "--sandbox", "--process-per-session"];
+export const ACP_ARGS = ["acp", "--stdio", "--include-default-customizations=false", "--sandbox", "--process-per-session", "--agent", ACP_CUSTOM_AGENT_NAME];
 
 export function acpStopReason(reason: string | undefined): Exclude<StopReason, "pending" | "toolUse"> {
 	switch (reason) {
@@ -48,8 +49,25 @@ const RUNTIME_UNAVAILABLE = "Antigravity is not enabled or the native model cata
 const RETIREMENT_FAILED = "Antigravity process retirement could not be confirmed; its native session cannot be safely resumed";
 const APP_STOP_UNCONFIRMED = "Antigravity did not confirm the application-ended native turn; its session cannot be safely resumed";
 const UNSYNCHRONIZED_END = "Antigravity finished with an unsynchronized native session; its session cannot be safely resumed";
-const FILE_TOOL_GUIDANCE = "For learner files, use the LearnHarness file tools. If no LearnHarness file tool can read it or the result is unreadable, tell the learner what happened and ask for the file in a supported format. Don’t use a shell command to work around it.";
+const FILE_TOOL_GUIDANCE = "For learner files, use the LearnHarness file tools. If no LearnHarness file tool can read it or the result is unreadable, tell the learner what happened and ask for the file in a supported format.";
 class NativeResumeUnavailable extends Error {}
+
+function appStopErrorTag(error: unknown): string {
+	const message = error instanceof Error ? error.message : "";
+	const acpError = /^Antigravity rejected ([a-z]+(?:\/[a-z_]+)*) \(ACP error (-?\d+|unknown)\)$/.exec(message);
+	if (acpError) return `${acpError[1]} ACP error ${acpError[2]}`;
+	const invalidResponse = /^Antigravity returned an invalid ACP response to ([a-z]+(?:\/[a-z_]+)*)$/.exec(message);
+	if (invalidResponse) return `${invalidResponse[1]} invalid response`;
+	if (message === "Request was aborted") return "aborted";
+	if (/^agy acp [a-z/]+ timed out$/.test(message)) return "timeout";
+	if (/^agy acp (?:output closed|connection (?:is )?closed|exited \(.+\))$/.test(message)) return "closed";
+	return "rejected";
+}
+
+function appStopReasonTag(reason: unknown): string {
+	if (reason === undefined || reason === null || reason === "") return "stopReason: missing";
+	return typeof reason === "string" && /^[a-z0-9_-]{1,32}$/i.test(reason) ? `stopReason: ${reason}` : "stopReason: invalid";
+}
 
 export function defaultRunAcp(args: string[], options: RunAcpBinaryOptions): ChildProcessWithoutNullStreams | null {
 	if (!antigravityRuntimeAllowed()) throw new Error(RUNTIME_UNAVAILABLE);
@@ -820,10 +838,12 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					return cleaned;
 				};
 				try {
-					if (tools.length) mcp = await createDirectMcpServer(tools);
 					signal.throwIfAborted();
 					if (runAcp === defaultRunAcp && !antigravityRuntimeAllowed()) throw new Error(RUNTIME_UNAVAILABLE);
 					if (chatId && (liveChatSessions.has(chatId) || retiringSessions.has(chatId))) throw new Error(RETIREMENT_FAILED);
+					await writeAcpCustomAgent(tempDir);
+					if (tools.length) mcp = await createDirectMcpServer(tools);
+					signal.throwIfAborted();
 					const env = externalCliEnv();
 					if (!mutationStarted) {
 						// Registration/occurrence and current reference checks immediately
@@ -1023,7 +1043,10 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 					inTool = false;
 					if (!sent || uncertain || signal.aborted) { bufferedUpdates.length = 0; return; }
 					for (const accept of bufferedUpdates.splice(0)) accept();
-					scheduleSteer();
+					// Do not hijack queued sibling MCP calls or let automatic
+					// background/context steers overlap an active prompt; those
+					// flush cleanly once the current prompt ends at stopReason="stop".
+					if (!live?.mcp?.hasPendingCalls() && steering.some(message => message.role === "user")) scheduleSteer();
 				},
 				onStop: () => { inTool = false; cancel(); },
 			});
@@ -1035,9 +1058,11 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 				try { result = await request; }
 				catch (error) {
 					if (!appStopped) throw error;
+					await steeringTask;
+					if (request !== latest) continue;
 					// A host stop tool may already have durably committed its effect.
 					// That is not proof AGY confirmed the terminal prompt response.
-					if (chatId) { uncertain = true; throw new Error(APP_STOP_UNCONFIRMED); }
+					if (chatId) { uncertain = true; throw new Error(`${APP_STOP_UNCONFIRMED} (${appStopErrorTag(error)})`); }
 					// One-shot workers keep their already accepted result contract.
 					result = {}; lateWork = true;
 				}
@@ -1058,7 +1083,7 @@ export function createAcpFrontendAgent(base: Agent, onUsageOrOpts?: ((usage: Ass
 			terminal = true;
 			if (chatId && appStopped && result?.stopReason !== "cancelled" && result?.stopReason !== "end_turn") {
 				uncertain = true;
-				throw new Error(APP_STOP_UNCONFIRMED);
+				throw new Error(`${APP_STOP_UNCONFIRMED} (${appStopReasonTag(result?.stopReason)})`);
 			}
 			if (inTool && !signal.aborted) {
 				uncertain = true;

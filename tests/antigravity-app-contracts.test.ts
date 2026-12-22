@@ -60,7 +60,7 @@ async function tool(name,args,id) {
 }
 rl.on('line', async line => {
   const request = JSON.parse(line);
-  if (request.method === 'initialize') reply(request.id,{protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:'1.5.28'},agentCapabilities:{promptCapabilities:{image:true},mcpCapabilities:{http:true},sessionCapabilities:{resume:{},close:{}}}});
+  if (request.method === 'initialize') reply(request.id,{protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:'1.6.1'},agentCapabilities:{promptCapabilities:{image:true},mcpCapabilities:{http:true},sessionCapabilities:{resume:{},close:{}}}});
   else if (request.method === 'session/new' || request.method === 'session/resume') {
     resumed=request.method==='session/resume';
     server=request.params.mcpServers[0];
@@ -301,25 +301,37 @@ test("successful native practice problem pose stops the run", { timeout: 15_000 
 	} finally { await closeLiveAcpSession(chat.id); }
 });
 
-test("native PDF reader receives page images and counts consulted pages through MCP", { timeout: 15_000 }, async () => {
+test("native PDF reader receives page images via session/resume prompt after text-only MCP render", { timeout: 15_000 }, async () => {
 	const pages: number[] = [];
 	const usages: number[] = [];
 	const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
-	const result = await runPdfReaderAgent({ path: join(import.meta.dirname, "fixtures", "sample-3page.pdf"), question: "Read page two." }, {
+	const result = await runPdfReaderAgent({ path: join(import.meta.dirname, "fixtures", "sample-3page.pdf"), question: "Read pages one and two." }, {
 		engine, onUsage: usage => usages.push(usage.totalTokens),
 		headless: { renderPdfPages: async (_path: string, requested: number[]) => { pages.push(...requested); return requested.map(page => ({ page, png })); } } as never,
 		runAcp: runFixture(`
-			const rendered=await tool('pdf_render',{pages:'2',dpi:100},1);
-			if (!rendered?.content.some(block=>block.type==='image')) return reply(request.id,{stopReason:'refusal'});
-			send({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Page two read. (p. 2)\\nPages consulted: 2'}}}});
-			reply(request.id,{stopReason:'end_turn',usage:{inputTokens:12,outputTokens:4,totalTokens:16}});
+			if (!resumed) {
+				const rendered = await tool('pdf_render', { pages: '1', dpi: 100 }, 1);
+				if (rendered?.content.some(block => block.type === 'image')) return reply(request.id, { stopReason: 'refusal' });
+				if (!JSON.stringify(rendered?.content).includes('next message')) return reply(request.id, { stopReason: 'refusal' });
+				return reply(request.id, { stopReason: 'cancelled', usage: { inputTokens: 12, outputTokens: 4, totalTokens: 16 } });
+			}
+			const hasImage = request.params.prompt.some(block => block.type === 'image' && block.mimeType === 'image/png' && typeof block.data === 'string' && block.data.length > 0);
+			if (!hasImage) return reply(request.id, { stopReason: 'refusal' });
+			if (request.params.prompt.some(block => block.type === 'text' && block.text.includes('p1'))) {
+				const rendered = await tool('pdf_render', { pages: '2', dpi: 100 }, 2);
+				if (rendered?.content.some(block => block.type === 'image')) return reply(request.id, { stopReason: 'refusal' });
+				return reply(request.id, { stopReason: 'cancelled', usage: { inputTokens: 14, outputTokens: 6, totalTokens: 20 } });
+			}
+			if (!request.params.prompt.some(block => block.type === 'text' && block.text.includes('p2'))) return reply(request.id, { stopReason: 'refusal' });
+			send({jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Pages one and two read. (p. 1, p. 2)\\nPages consulted: 1, 2'}}}});
+			reply(request.id,{stopReason:'end_turn',usage:{inputTokens:20,outputTokens:5,totalTokens:25}});
 		`),
 	});
-	assert.deepEqual(pages, [2]);
-	assert.deepEqual(result.pagesRead, [2]);
-	assert.deepEqual(result.pagesConsulted, [2]);
-	assert.match(result.brief, /Page two read\./);
-	assert.deepEqual(usages, [16]);
+	assert.deepEqual(pages, [1, 2]);
+	assert.deepEqual(result.pagesRead, [1, 2]);
+	assert.deepEqual(result.pagesConsulted, [1, 2]);
+	assert.match(result.brief, /Pages one and two read\./);
+	assert.deepEqual(usages, [16, 20, 25]);
 });
 
 test("native history never runs LearnHarness summarization at preflight or settle", async () => {
